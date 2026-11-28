@@ -26,7 +26,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from io import StringIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 from urllib.parse import urlparse, urlunparse
 
@@ -276,7 +276,7 @@ class Loader(DiagnosticBase):
         for filename in repo.get('files', []):
             if '://' in uri:
                 parsed = urlparse(uri)
-                new_path = Path(parsed.path) / filename
+                new_path = str(PurePosixPath(parsed.path).parent / filename)
                 new_uri = urlunparse(parsed._replace(path=new_path))
             else:
                 new_uri = Path(uri).parent / filename
@@ -492,10 +492,15 @@ class Converter:
     def _mk_system(self, data: desc_dict) -> System:
         bases = [self._resolve(System, x)
                  for x in self._get(data, 'bases', list, [])]
+        # a system of systems may have no modules of its own
         modules = {name: self._resolve(Interface,
                                        x if isinstance(x, str) else {name: x})
-                   for (name, x) in self._get(data, 'modules', dict).items()}
-        systems = {name: self._resolve(System, x) for (name, x) in
+                   for (name, x) in
+                   self._get(data, 'modules', dict, {}).items()}
+        # subsystems are written like modules (spec: "analogous to modules")
+        systems = {name: self._resolve(System,
+                                       x if isinstance(x, str) else {name: x})
+                   for (name, x) in
                    self._get(data, 'systems', dict, {}).items()}
         return System(
             name=self._get(data, 'name', str),

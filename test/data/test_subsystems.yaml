@@ -1,0 +1,109 @@
+---
+kind: Repository
+name: "TestSubsystems"
+version: 1
+description: "Test fixtures for systems of systems and system part references"
+files: []
+systems:
+  - Sensor:1
+  - Assembly:1
+  - Gauge:1
+interfaces: []
+features: []
+parameters:
+  - _gain:0
+  - _trim:0
+postfixes: []
+commands: []
+datainfo: []
+properties:
+  SECNode: []
+  System: []
+  Module: []
+  Parameter: []
+  Command: []
+
+---
+kind: Parameter
+name: _gain
+version: 0
+datainfo: double
+readonly: true
+description: A required custom parameter.
+
+---
+kind: Parameter
+name: _trim
+version: 0
+datainfo: double
+readonly: true
+optional: true
+description: An optional custom parameter.
+
+---
+kind: System
+name: Sensor
+version: 1
+description: A single sensor module.
+modules:
+  sensor:
+    definition: Readable:1
+    description: The sensor.
+    parameters:
+      # plain references, resolved from the repository
+      - _gain:0
+      - _trim:0
+      # a reference that only refines the description keeps the
+      # definition's 'optional'
+      - _trim2:
+          definition: _trim:0
+          description: Another optional parameter.
+      - value:
+          datainfo:
+            type: number
+      - _readings:
+          optional: true
+          datainfo:
+            type: array
+            members:
+              type: double
+      - _setup:
+          optional: true
+          datainfo:
+            type: struct
+            members:
+              gain:
+                type: double
+              name:
+                type: string
+      - _pair:
+          optional: true
+          datainfo:
+            type: tuple
+            members:
+              - type: double
+              - type: string
+
+---
+kind: System
+name: Gauge
+version: 1
+description: Something that is not a Sensor.
+modules:
+  gauge:
+    definition: Readable:1
+    description: The gauge.
+
+---
+kind: System
+name: Assembly
+version: 1
+description: A system of systems without modules of its own.
+systems:
+  main:
+    definition: Sensor:1
+    description: The main sensor.
+  spare:
+    definition: Sensor:1
+    description: A spare sensor.
+    optional: true

@@ -25,6 +25,9 @@
 
 from copy import deepcopy
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from secop_check import Severity
 
@@ -363,3 +366,169 @@ class TestSystemSpecs:
                    (ERROR, 'property does not exist, expected '
                    "{'function': 'temperature'} from system definition",
                    'System te:Module temperature_sample:Property meaning'))
+
+
+SUBSYSTEMS_FIXTURE = str(HERE / 'data' / 'test_subsystems.yaml')
+
+
+def _sensor_mod(**extra: object) -> dict[str, Any]:
+    mod: dict[str, Any] = deepcopy(READABLE_MOD)
+    accessibles: dict[str, Any] = mod['accessibles']
+    accessibles['_gain'] = {
+        'description': 'g', 'datainfo': {'type': 'double'}, 'readonly': True}
+    accessibles.update(extra)
+    return mod
+
+
+def _assembly_node() -> dict:
+    return {
+        'modules': {'s1': _sensor_mod()},
+        'systems': {
+            's1_system': {'description': 'x', 'system': 'Sensor:1',
+                          'modules': {'sensor': 's1'}},
+            'assembly': {'description': 'x', 'system': 'Assembly:1',
+                         'modules': {'main': 's1_system'}},
+        },
+        **NODE_PROPS,
+    }
+
+
+class TestSubsystems:
+    """Systems of systems, and references in system part definitions."""
+
+    def test_valid_assembly(self):
+        """Subsystem parts map to systems; optional ones may be left out."""
+        assert not check(_assembly_node(), SUBSYSTEMS_FIXTURE, version='2.0')
+
+    def test_missing_required_subsystem(self):
+        d = _assembly_node()
+        d['systems']['assembly']['modules'] = {}
+        assert_has(check(d, SUBSYSTEMS_FIXTURE, version='2.0'),
+                   (ERROR, "missing required subsystem 'main'",
+                    'System assembly'))
+
+    def test_subsystem_mapped_to_module(self):
+        d = _assembly_node()
+        d['systems']['assembly']['modules']['main'] = 's1'
+        assert_has(check(d, SUBSYSTEMS_FIXTURE, version='2.0'),
+                   (ERROR, ("subsystem 'main' maps to 's1', which is not a "
+                     'system of this node'), 'System assembly'))
+
+    def test_subsystem_of_wrong_kind(self):
+        d = _assembly_node()
+        d['modules']['g1'] = deepcopy(READABLE_MOD)
+        d['systems']['g1_system'] = {'description': 'x', 'system': 'Gauge',
+                                     'modules': {'gauge': 'g1'}}
+        d['systems']['assembly']['modules']['spare'] = 'g1_system'
+        assert_has(check(d, SUBSYSTEMS_FIXTURE, version='2.0'),
+                   (ERROR, ("subsystem 'spare' maps to 'g1_system', which is "
+                     "a 'Gauge' system, expected Sensor:1"), 'System assembly'))
+
+    def test_plain_reference_required(self):
+        """A plain 'name:version' reference uses the definition's optional."""
+        d = _assembly_node()
+        del d['modules']['s1']['accessibles']['_gain']
+        assert_has(check(d, SUBSYSTEMS_FIXTURE, version='2.0'),
+                   (ERROR, 'parameter is required by the system definition',
+                    'System s1_system:Module sensor:Parameter _gain'))
+
+    def test_plain_reference_datainfo(self):
+        d = _assembly_node()
+        d['modules']['s1']['accessibles']['_gain']['datainfo'] = {
+            'type': 'string'}
+        assert_has(check(d, SUBSYSTEMS_FIXTURE, version='2.0'),
+                   # from the repository's parameter definition
+                   (ERROR, "expected datainfo type 'double', got 'string'",
+                    'Module s1:Parameter _gain'),
+                   # from the system definition
+                   (ERROR, ("datainfo type is 'string', expected 'double' "
+                     'from system definition'),
+                    'System s1_system:Module sensor:Parameter _gain'))
+
+    def test_number_type(self):
+        """'number' accepts double, int and scaled, nothing else."""
+        for datainfo in ({'type': 'double'},
+                         {'type': 'int', 'min': 0, 'max': 10},
+                         {'type': 'scaled', 'min': 0, 'max': 10,
+                          'scale': 0.1}):
+            d = _assembly_node()
+            d['modules']['s1']['accessibles']['value']['datainfo'] = datainfo
+            assert not check(d, SUBSYSTEMS_FIXTURE, version='2.0'), datainfo
+        d = _assembly_node()
+        d['modules']['s1']['accessibles']['value']['datainfo'] = {
+            'type': 'string'}
+        assert_has(check(d, SUBSYSTEMS_FIXTURE, version='2.0'),
+                   (ERROR, ("datainfo type is 'string', expected 'number' "
+                     'from system definition'),
+                    'System s1_system:Module sensor:Parameter value'))
+
+    def test_members_may_carry_more_properties(self):
+        """Members are checked against what the definition states only."""
+        d = _assembly_node()
+        d['modules']['s1'] = _sensor_mod(
+            _readings={'description': 'r', 'readonly': True, 'datainfo': {
+                'type': 'array', 'minlen': 0, 'maxlen': 10,
+                'members': {'type': 'double', 'unit': 'K', 'min': 0}}},
+            _setup={'description': 's', 'readonly': False, 'datainfo': {
+                'type': 'struct', 'members': {
+                    'gain': {'type': 'double', 'unit': 'V'},
+                    'name': {'type': 'string', 'maxchars': 10},
+                    'extra': {'type': 'bool'}}}},
+            _pair={'description': 'p', 'readonly': True, 'datainfo': {
+                'type': 'tuple', 'members': [
+                    {'type': 'double', 'unit': 'A'}, {'type': 'string'}]}},
+        )
+        assert not check(d, SUBSYSTEMS_FIXTURE, version='2.0')
+
+    def test_members_mismatch(self):
+        d = _assembly_node()
+        d['modules']['s1'] = _sensor_mod(
+            _readings={'description': 'r', 'readonly': True, 'datainfo': {
+                'type': 'array', 'maxlen': 10, 'members': {'type': 'string'}}},
+            _setup={'description': 's', 'readonly': False, 'datainfo': {
+                'type': 'struct', 'members': {
+                    'gain': {'type': 'double'}}}},
+            _pair={'description': 'p', 'readonly': True, 'datainfo': {
+                'type': 'tuple', 'members': [{'type': 'double'}]}},
+        )
+        sctx = 'System s1_system:Module sensor:Parameter '
+        assert_has(check(d, SUBSYSTEMS_FIXTURE, version='2.0'),
+                   (ERROR, ("datainfo.members type is 'string', expected "
+                     "'double' from system definition"), sctx + '_readings'),
+                   (ERROR, "datainfo.members lacks struct member 'name'",
+                    sctx + '_setup'),
+                   (ERROR, 'datainfo.members has 1 elements, expected 2',
+                    sctx + '_pair'))
+
+
+def test_repository_files_relative_to_url(monkeypatch: pytest.MonkeyPatch):
+    """Files of a repository loaded from a URL are next to the repository."""
+    import secop_check.schema  # noqa: PLC0415
+
+    base = 'https://example.org/schema/'
+    served = {base + 'repo.yaml': SUBSYSTEMS_FIXTURE.replace(
+        'test_subsystems.yaml', 'test_system.yaml')}
+    requested = []
+
+    def fake_open(uri: str) -> object:
+        requested.append(uri)
+        return Path(served[uri]).open(encoding='utf-8')
+
+    monkeypatch.setattr(secop_check.schema, 'requests_open', fake_open)
+    d = deepcopy(MIN_NODE)
+    d['schemata'] = [base + 'repo.yaml']
+    check(d, version='2.0')
+    assert requested == [base + 'repo.yaml']
+
+    # a repository listing a file: it must be fetched from the same folder
+    with Path(SUBSYSTEMS_FIXTURE).open(encoding='utf-8') as f:
+        repo = f.read().replace('files: []', 'files:\n  - more.yaml', 1)
+    served[base + 'repo.yaml'] = str(HERE / 'data' / '_url_repo.yaml')
+    Path(served[base + 'repo.yaml']).write_text(repo, encoding='utf-8')
+    served[base + 'more.yaml'] = str(HERE / 'data' / 'test_system.yaml')
+    try:
+        requested.clear()
+        check(d, version='2.0')
+    finally:
+        Path(served[base + 'repo.yaml']).unlink()
+    assert requested == [base + 'repo.yaml', base + 'more.yaml']

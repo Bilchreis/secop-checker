@@ -234,12 +234,14 @@ class SystemChecker(BaseVisitor):
         for sysname, sysdesc in systems.items():
             with self.checker.with_context(ctx.System(sysname)):
                 self._check_one(sysname, sysdesc, module_names,
-                                modules_desc, sys_props)
+                                modules_desc, sys_props,
+                                node_systems=systems)
 
-    def _check_one(self, sysname: str, sysdesc: object,
+    def _check_one(self, sysname: str, sysdesc: object,  # noqa: PLR0913
                    module_names: set[str],
                    modules_desc: dict[str, dict],
-                   sys_props: dict[str, tuple]) -> None:
+                   sys_props: dict[str, tuple], *,
+                   node_systems: dict[str, object]) -> None:
         if not isinstance(sysdesc, dict):
             self.checker.emit(Severity.ERROR,
                               'systems entry must be an object')
@@ -279,12 +281,15 @@ class SystemChecker(BaseVisitor):
                               f'references unknown system {system_ref!r}')
             return
 
-        # collect all module requirements from system and its bases
+        # collect all module and subsystem requirements from system and
+        # its bases
         required_modules: dict[str, Interface] = {}
+        required_systems: dict[str, System] = {}
 
         def _collect(sys_obj: System) -> None:
             for base in sys_obj.bases:
                 _collect(base)
+            required_systems.update(sys_obj.systems)
             for modname, iface in sys_obj.modules.items():
                 if modname in required_modules:
                     existing = required_modules[modname]
@@ -308,7 +313,10 @@ class SystemChecker(BaseVisitor):
             return
 
         self._check_module_mappings(
-            required_modules, modules_map, module_names, system_ref)
+            required_modules, modules_map, module_names, system_ref,
+            set(required_systems))
+        self._check_subsystem_mappings(
+            required_systems, modules_map, node_systems)
 
         # check module specifications against actual modules
         for modname, iface in required_modules.items():
@@ -326,7 +334,8 @@ class SystemChecker(BaseVisitor):
 
     def _check_module_mappings(self, required_modules: dict,
                                 modules_map: dict, module_names: set[str],
-                                system_ref: str) -> None:
+                                system_ref: str,
+                                subsystem_names: set[str]) -> None:
         for modname, iface in required_modules.items():
             optional = getattr(iface, 'optional', False) if \
                 hasattr(iface, 'optional') else False
@@ -357,15 +366,100 @@ class SystemChecker(BaseVisitor):
                     )
 
         for modname in modules_map:
-            if modname not in required_modules:
+            if modname not in required_modules and \
+               modname not in subsystem_names:
                 self.checker.emit(
                     Severity.WARNING,
                     f'module {modname!r} is not defined in system '
                     f'{system_ref!r}',
                 )
 
-    def _has_raw_specs(self, items: list) -> bool:
-        return bool(items) and isinstance(items[0], dict)
+    def _check_subsystem_mappings(self, required_systems: dict[str, System],
+                                  modules_map: dict,
+                                  node_systems: dict[str, object]) -> None:
+        """Check the parts of a system of systems.
+
+        A subsystem part is mapped, like a module part, in the 'modules'
+        mapping of the system entry, but to the name of another system of
+        the same node; that system then has to be of the required kind.
+        """
+        for role, subsys in required_systems.items():
+            target = modules_map.get(role)
+            if target is None:
+                if not getattr(subsys, 'optional', False):
+                    self.checker.emit(
+                        Severity.ERROR,
+                        f'missing required subsystem {role!r} '
+                        "in 'modules' mapping",
+                    )
+                continue
+            entry = node_systems.get(target) \
+                if isinstance(target, str) else None
+            if not isinstance(entry, dict):
+                self.checker.emit(
+                    Severity.ERROR,
+                    f'subsystem {role!r} maps to {target!r}, '
+                    'which is not a system of this node',
+                )
+                continue
+            ref = cast('desc_dict', entry).get('system')
+            if not isinstance(ref, str):
+                continue  # reported when checking that system itself
+            name, _, version = ref.partition(':')
+            if name != subsys.name or \
+               (version and version != str(subsys.version)):
+                self.checker.emit(
+                    Severity.ERROR,
+                    f'subsystem {role!r} maps to {target!r}, which is a '
+                    f'{ref!r} system, expected '
+                    f'{subsys.name}:{subsys.version}',
+                )
+
+    def _spec_items(self, items: list,
+                    kind: type[Parameter | Command],
+                    ) -> list[tuple[str, dict]]:
+        """Name and requirements of each accessible a system part lists.
+
+        The list keeps the system definition's raw form: a reference string
+        ('name:version'), a 1-element dict with inline/override properties,
+        or (if the part does not refine the interface) resolved entities,
+        which add nothing beyond the interface.  For references, the
+        referenced definition supplies the defaults for 'optional' and
+        'datainfo'.
+        """
+        result = []
+        for item in items:
+            if isinstance(item, str):
+                name, props = item.partition(':')[0], {'definition': item}
+            elif isinstance(item, dict):
+                ((name, props),) = cast('dict[str, Any]', item).items()
+                props = dict(props or {})
+            else:
+                continue
+            if 'definition' in props:
+                defaults = self._definition_defaults(kind, props['definition'])
+                if defaults is None:
+                    continue
+                props = {**defaults, **props}
+            result.append((name, props))
+        return result
+
+    def _definition_defaults(self, kind: type[Parameter | Command],
+                             ref: object) -> dict[str, Any] | None:
+        name, _, version = str(ref).partition(':')
+        entity = self.inv.get(kind, name,
+                              int(version) if version.isdigit() else None)
+        if entity is None:
+            self.checker.emit(
+                Severity.ERROR,
+                f'system definition references unknown '
+                f'{kind.__name__} {ref!r}',
+            )
+            return None
+        defaults: dict[str, Any] = {'optional': entity.optional}
+        if isinstance(entity, Parameter):
+            defaults['datainfo'] = entity.datainfo
+        return defaults
 
     def _check_module_spec(self, spec: Interface, actual_modname: str,
                            modules_desc: dict[str, dict]) -> None:
@@ -379,21 +473,17 @@ class SystemChecker(BaseVisitor):
         accessibles = actual.get('accessibles', {})
 
         # 2. parameter specs
-        if self._has_raw_specs(spec.parameters):
-            for pspec in cast('list[dict[str, dict]]', spec.parameters):
-                for pname, pprops in pspec.items():
-                    with self.checker.with_context(ctx.Parameter(pname)):
-                        self._check_param_spec(pname, pprops, accessibles)
+        for pname, pprops in self._spec_items(spec.parameters, Parameter):
+            with self.checker.with_context(ctx.Parameter(pname)):
+                self._check_param_spec(pname, pprops, accessibles)
 
         # 3. command specs
-        if self._has_raw_specs(spec.commands):
-            for cspec in cast('list[dict[str, dict]]', spec.commands):
-                for cname, cprops in cspec.items():
-                    with self.checker.with_context(ctx.Command(cname)):
-                        self._check_cmd_spec(cname, cprops, accessibles)
+        for cname, cprops in self._spec_items(spec.commands, Command):
+            with self.checker.with_context(ctx.Command(cname)):
+                self._check_cmd_spec(cname, cprops, accessibles)
 
         # 4. module-level property specs
-        if self._has_raw_specs(spec.properties):
+        if spec.properties and isinstance(spec.properties[0], dict):
             for mpspec in cast('list[dict[str, dict]]', spec.properties):
                 for pname, pprops in mpspec.items():
                     with self.checker.with_context(ctx.Property(pname)):
@@ -469,32 +559,88 @@ class SystemChecker(BaseVisitor):
                                 f'expected {forced_val!r}',
                             )
 
-    def _check_datainfo(self, pname: str, expected: dict,
-                        actual: dict) -> None:
+    @staticmethod
+    def _type_matches(etype: str, atype: str) -> bool:
+        if etype in {atype, 'any'}:
+            return True
+        if etype == 'number':  # as used by the core definitions
+            return atype in {'double', 'int', 'scaled'}
+        return etype == 'string' and atype == 'enum'
+
+    def _check_datainfo(self, pname: str, expected: object,
+                        actual: dict, path: str = 'datainfo') -> None:
+        """Check that ``actual`` fulfills the constraints in ``expected``.
+
+        Only what the system definition states is checked, so the actual
+        datainfo may carry more properties (unit, limits, ...).  Members of
+        arrays, structs and tuples are checked the same way.
+        """
+        if isinstance(expected, str):
+            expected = {'type': expected}
+        if not isinstance(expected, dict) or not isinstance(actual, dict):
+            return
+        expected = cast('desc_dict', expected)
         etype = expected.get('type')
         atype = actual.get('type')
-        if etype and atype and etype != atype \
-                and not (etype == 'string' and atype == 'enum'):
+        if etype and atype and not self._type_matches(etype, atype):
             self.checker.emit(
                     Severity.ERROR,
-                    f'datainfo type is {atype!r}, '
+                    f'{path} type is {atype!r}, '
                     f'expected {etype!r} from system definition',
                 )
         for key, evalue in expected.items():
             if key in {'type', 'description'}:
                 continue
-            if key not in actual:
+            if key == 'members':
+                self._check_members(pname, etype, evalue, actual, path)
+            elif key not in actual:
                 self.checker.emit(
                     Severity.ERROR,
-                    f'missing datainfo property {key!r} '
+                    f'missing {path} property {key!r} '
                     f'(expected {evalue!r} from system definition)',
                 )
             elif actual[key] != evalue:
                 self.checker.emit(
                     Severity.ERROR,
-                    f'datainfo.{key} is {actual[key]!r}, '
+                    f'{path}.{key} is {actual[key]!r}, '
                     f'expected {evalue!r} from system definition',
                 )
+
+    def _check_members(self, pname: str, etype: object, expected: object,
+                       actual: dict, path: str) -> None:
+        amembers = actual.get('members')
+        if amembers is None:
+            self.checker.emit(
+                Severity.ERROR,
+                f"missing {path} property 'members' "
+                f'(expected {expected!r} from system definition)',
+            )
+        elif etype == 'struct' and isinstance(expected, dict):
+            for mname, mexpected in cast('desc_dict', expected).items():
+                if mname not in amembers:
+                    self.checker.emit(
+                        Severity.ERROR,
+                        f'{path}.members lacks struct member {mname!r} '
+                        'required by the system definition',
+                    )
+                else:
+                    self._check_datainfo(pname, mexpected, amembers[mname],
+                                         f'{path}.members.{mname}')
+        elif etype == 'tuple' and isinstance(expected, list):
+            if len(amembers) != len(expected):
+                self.checker.emit(
+                    Severity.ERROR,
+                    f'{path}.members has {len(amembers)} elements, '
+                    f'expected {len(expected)} from system definition',
+                )
+                return
+            for i, (mexpected, mactual) in enumerate(
+                    zip(expected, amembers, strict=True)):
+                self._check_datainfo(pname, mexpected, mactual,
+                                     f'{path}.members[{i}]')
+        else:  # array (and anything with a single member datainfo)
+            self._check_datainfo(pname, expected, amembers,
+                                 f'{path}.members')
 
     def _check_cmd_spec(self, cname: str, cprops: dict,
                         accessibles: dict) -> None:
