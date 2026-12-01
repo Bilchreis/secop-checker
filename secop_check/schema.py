@@ -23,6 +23,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from copy import deepcopy
 from dataclasses import dataclass
 from io import StringIO
@@ -47,12 +49,51 @@ from .dataty import Dataty
 
 COMMON_META = {'kind', 'name', 'version', 'description'}
 
+# (connect, read) timeouts in seconds for fetching remote schema files
+REMOTE_TIMEOUT = (30, 60)
+# seconds a fetched remote schema file is reused without fetching it again
+REMOTE_CACHE_TTL = 600.0
+
+_session = requests.Session()
+_clock = time.monotonic  # replaceable in tests
+# uri -> (fetch time, text); only successful fetches are stored
+_remote_cache: dict[str, tuple[float, str]] = {}
+_remote_locks: dict[str, threading.Lock] = {}
+_remote_locks_guard = threading.Lock()
+
+
+def clear_remote_cache() -> None:
+    """Forget all cached remote schema files."""
+    with _remote_locks_guard:
+        _remote_cache.clear()
+
+
+def _fetch_remote(uri: str) -> str:
+    """Fetch a remote file, reusing a cached copy that is fresh enough.
+
+    Concurrent requests for the same URI share a single fetch.  If fetching
+    fails and an older copy is cached, that copy is used instead.
+    """
+    with _remote_locks_guard:
+        lock = _remote_locks.setdefault(uri, threading.Lock())
+    with lock:
+        cached = _remote_cache.get(uri)
+        if cached and _clock() - cached[0] < REMOTE_CACHE_TTL:
+            return cached[1]
+        try:
+            resp = _session.get(uri, timeout=REMOTE_TIMEOUT)
+            resp.raise_for_status()
+        except requests.RequestException:
+            if cached:
+                return cached[1]
+            raise
+        _remote_cache[uri] = (_clock(), resp.text)
+        return resp.text
+
 
 def requests_open(uri: str) -> StringIO:
     """Open a URI using requests and return a file-like object."""
-    resp = requests.get(uri, timeout=5)
-    resp.raise_for_status()
-    return StringIO(resp.text)
+    return StringIO(_fetch_remote(uri))
 
 
 @dataclass
